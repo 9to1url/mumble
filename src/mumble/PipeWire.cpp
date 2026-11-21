@@ -23,6 +23,15 @@
 
 static std::unique_ptr< PipeWireSystem > pws;
 
+// pw_buffer as of PipeWire 0.3.49, which added the "requested" field.
+// The bundled headers predate it, so we use this layout-compatible struct to read the field.
+struct pw_buffer_0_3_49 {
+	spa_buffer *buffer;
+	void *user_data;
+	uint64_t size;
+	uint64_t requested;
+};
+
 class PipeWireInputRegistrar : public AudioInputRegistrar {
 private:
 	AudioInput *create() override;
@@ -127,7 +136,7 @@ void PipeWireInit::destroy() {
 
 static PipeWireInit pwi;
 
-PipeWireSystem::PipeWireSystem() : m_ok(false), m_users(0) {
+PipeWireSystem::PipeWireSystem() : m_ok(false), m_hasRequestedFrames(false), m_users(0) {
 	// clang-format off
 	const QStringList names {
 		// Common names used by Linux distributions.
@@ -166,6 +175,11 @@ PipeWireSystem::PipeWireSystem() : m_ok(false), m_users(0) {
 	RESOLVE(pw_stream_queue_buffer);
 
 	qInfo("PipeWire %s from %s", pw_get_library_version(), qPrintable(m_lib.fileName()));
+
+	unsigned int major = 0, minor = 0, micro = 0;
+	if (sscanf(pw_get_library_version(), "%u.%u.%u", &major, &minor, &micro) == 3) {
+		m_hasRequestedFrames = major > 0 || minor > 3 || (minor == 3 && micro >= 49);
+	}
 
 	pw_init(nullptr, nullptr);
 
@@ -414,16 +428,32 @@ void PipeWireOutput::processCallback(void *param) {
 	chunk->offset = 0;
 	chunk->stride = sizeof(float) * pwo->iChannels;
 
-	const uint32_t frames = std::min(data.maxsize / chunk->stride, pwo->iFrameSize);
+	// Fill as many frames as the graph requests for this cycle (the quantum can be much larger than our
+	// mixer frame size, e.g. 2048 frames), otherwise the stream underruns and playback is silent or choppy.
+	uint32_t frames = data.maxsize / chunk->stride;
+	if (pws->hasRequestedFrames()) {
+		const uint64_t requested = reinterpret_cast< pw_buffer_0_3_49 * >(buffer)->requested;
+		if (requested > 0) {
+			frames = static_cast< uint32_t >(std::min< uint64_t >(frames, requested));
+		}
+	}
 
 	chunk->size = frames * chunk->stride;
-	if (!pwo->mix(data.data, frames)) {
-		// When the mixer has no data available to write, we still need to push silence.
-		// This is to avoid an infinite loop when destroying the stream.
-		// In that infinite loop, Pipewire would wait until the stream starts draining.
-		// But this never happens, if we don't push new data.
-		// Thus pw_stream_destroy() would block forever.
-		memset(data.data, 0, sizeof(float) * chunk->size);
+
+	// Mix in chunks of at most iFrameSize, as the mixer's internal buffers are sized for that.
+	auto out = static_cast< float * >(data.data);
+	for (uint32_t done = 0; done < frames;) {
+		const uint32_t count = std::min(frames - done, pwo->iFrameSize);
+		float *dest          = out + done * pwo->iChannels;
+		if (!pwo->mix(dest, count)) {
+			// When the mixer has no data available to write, we still need to push silence.
+			// This is to avoid an infinite loop when destroying the stream.
+			// In that infinite loop, Pipewire would wait until the stream starts draining.
+			// But this never happens, if we don't push new data.
+			// Thus pw_stream_destroy() would block forever.
+			memset(dest, 0, count * chunk->stride);
+		}
+		done += count;
 	}
 
 	pwo->m_engine->queueBuffer(buffer);

@@ -57,12 +57,14 @@ class PipeWireSystem : public QObject {
 
 public:
 	bool isOk() { return m_ok; };
+	bool hasRequestedFrames() { return m_hasRequestedFrames; };
 
 	PipeWireSystem();
 	~PipeWireSystem();
 
 protected:
 	bool m_ok;
+	bool m_hasRequestedFrames;
 	uint8_t m_users;
 	QLibrary m_lib;
 
